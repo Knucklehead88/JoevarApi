@@ -163,8 +163,8 @@ public static class CustomerProgressEndpoints
                 .OrderByDescending(booking => booking.PaidAt)
                 .Select(booking => booking.PaidAt)
                 .FirstOrDefault(),
-            db.PromoCodes.Where(promo => promo.CustomerId == customer.Id).Select(promo => promo.Code).FirstOrDefault(),
-            db.PromoCodes.Where(promo => promo.CustomerId == customer.Id).Select(promo => promo.DiscountCents).FirstOrDefault());
+            db.PromoCodeRedemptions.Where(use => use.CustomerId == customer.Id).Select(use => use.PromoCode!.Code).FirstOrDefault(),
+            db.PromoCodeRedemptions.Where(use => use.CustomerId == customer.Id).Select(use => (long?)use.DiscountCents).FirstOrDefault());
 }
 
 /// <summary><see cref="Key"/> is set on stages the website completes itself ("deposit").</summary>

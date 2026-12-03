@@ -19,8 +19,6 @@ public static class PromoCodes
 
     public const string NotFoundMessage = "This promo code isn't valid. Check it and try again.";
 
-    public const string UsedMessage = "This promo code has already been used.";
-
     /// <summary>A new random code, "JOE-7KQ4M2" (31^6 ≈ 887 million possibilities).</summary>
     public static string NewCode() =>
         $"{Prefix}-{string.Concat(Enumerable.Range(0, 6).Select(_ => Alphabet[RandomNumberGenerator.GetInt32(Alphabet.Length)]))}";
@@ -50,17 +48,16 @@ public static class PromoCodes
         return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cents) && cents >= 0 ? cents : DefaultDiscountCents;
     }
 
-    /// <summary>Whether a code can be redeemed (exists and unused), without redeeming it: null when it can, else why not.</summary>
+    /// <summary>Whether a code can be used (it exists; codes can be used any number of times): null when it can, else why not.</summary>
     public static async Task<string?> CheckAsync(AppDbContext db, string? typed, CancellationToken cancellationToken)
     {
         var code = Normalize(typed);
-        var promo = code is null ? null : await db.PromoCodes.AsNoTracking().FirstOrDefaultAsync(candidate => candidate.Code == code, cancellationToken);
-        return promo is null ? NotFoundMessage : promo.CustomerId is null ? null : UsedMessage;
+        return code is not null && await db.PromoCodes.AnyAsync(candidate => candidate.Code == code, cancellationToken) ? null : NotFoundMessage;
     }
 
     /// <summary>
-    /// Redeems a code for a customer, once: a code already theirs is fine (e.g. booking again after an unpaid
-    /// checkout), a code someone else used isn't, and a customer who has another code can't add a second.
+    /// Uses a code for a customer. A code can be used by any number of customers, but each customer uses one code: the
+    /// code they already used is fine again (e.g. booking again), another one isn't.
     /// </summary>
     public static async Task<RedeemResult> RedeemAsync(AppDbContext db, string? typed, Guid customerId, string via, CancellationToken cancellationToken)
     {
@@ -71,56 +68,47 @@ public static class PromoCodes
             return RedeemResult.Failed(NotFoundMessage);
         }
 
-        if (promo.CustomerId == customerId)
+        if (await FindForCustomerAsync(db, customerId, cancellationToken) is { } existing)
         {
-            return RedeemResult.Redeemed(promo);
+            return existing.Code == promo.Code
+                ? existing
+                : RedeemResult.Failed($"You already have a promo code ({existing.Code}); only one can be used.");
         }
 
-        if (promo.CustomerId is not null)
+        var use = new PromoCodeRedemption
         {
-            return RedeemResult.Failed(UsedMessage);
-        }
-
-        var existing = await db.PromoCodes.AsNoTracking().Where(candidate => candidate.CustomerId == customerId)
-            .Select(candidate => candidate.Code).FirstOrDefaultAsync(cancellationToken);
-        if (existing is not null)
-        {
-            return RedeemResult.Failed($"You already have a promo code ({existing}); only one can be used.");
-        }
-
-        // Conditional on the code still being unused, so two people redeeming it at once can't both get it.
-        var discount = await DiscountCentsAsync(db, cancellationToken);
-        var now = DateTimeOffset.UtcNow;
-        int changed;
+            PromoCodeId = promo.Id,
+            CustomerId = customerId,
+            Via = via,
+            DiscountCents = await DiscountCentsAsync(db, cancellationToken)
+        };
+        db.PromoCodeRedemptions.Add(use);
         try
         {
-            changed = await db.PromoCodes
-                .Where(candidate => candidate.Id == promo.Id && candidate.CustomerId == null)
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(candidate => candidate.CustomerId, customerId)
-                    .SetProperty(candidate => candidate.RedeemedAt, now)
-                    .SetProperty(candidate => candidate.RedeemedVia, via)
-                    .SetProperty(candidate => candidate.DiscountCents, discount), cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
         }
         catch (DbUpdateException)
         {
-            // The one-code-per-customer index: they redeemed another code at the same moment.
-            return RedeemResult.Failed("You already have a promo code; only one can be used.");
+            // The one-code-per-customer index: they used a code at the same moment (maybe this one, in another tab).
+            db.Entry(use).State = EntityState.Detached;
+            return await FindForCustomerAsync(db, customerId, cancellationToken) is { } now && now.Code == promo.Code
+                ? now
+                : RedeemResult.Failed("You already have a promo code; only one can be used.");
         }
 
-        if (changed == 0)
-        {
-            return RedeemResult.Failed(UsedMessage);
-        }
-
-        return RedeemResult.Redeemed(await db.PromoCodes.AsNoTracking().FirstAsync(candidate => candidate.Id == promo.Id, cancellationToken));
+        return new RedeemResult(promo.Code, use.DiscountCents, use.RedeemedAt, null);
     }
+
+    /// <summary>The code a customer used, if any.</summary>
+    public static Task<RedeemResult?> FindForCustomerAsync(AppDbContext db, Guid customerId, CancellationToken cancellationToken) =>
+        db.PromoCodeRedemptions.AsNoTracking()
+            .Where(use => use.CustomerId == customerId)
+            .Select(use => new RedeemResult(use.PromoCode!.Code, use.DiscountCents, use.RedeemedAt, null))
+            .FirstOrDefaultAsync(cancellationToken)!;
 }
 
-/// <summary>A redeemed code, or why it couldn't be redeemed.</summary>
-public sealed record RedeemResult(PromoCode? Promo, string? Error)
+/// <summary>A used code (<see cref="Code"/>, the discount it gave and when), or why it couldn't be used.</summary>
+public sealed record RedeemResult(string? Code, long DiscountCents, DateTimeOffset? RedeemedAt, string? Error)
 {
-    public static RedeemResult Redeemed(PromoCode promo) => new(promo, null);
-
-    public static RedeemResult Failed(string error) => new(null, error);
+    public static RedeemResult Failed(string error) => new(null, 0, null, error);
 }

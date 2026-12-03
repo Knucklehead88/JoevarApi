@@ -8,9 +8,10 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>
-/// Promo codes (<see cref="PromoCodes"/>). Staff: the list with who each code was given to and who redeemed it,
-/// generating a batch, editing who it was given to, deleting an unused one, and the discount setting. Anyone: checking
-/// a code (rate limited). A signed-in customer: redeeming a code on their account (after signing up) and seeing it.
+/// Promo codes (<see cref="PromoCodes"/>). Staff: the list with who each code was given to and how often it was used,
+/// who used one, generating a batch, editing who it was given to (one code, or many from a spreadsheet), deleting an
+/// unused one, and the discount setting. Anyone: checking a code (rate limited). A signed-in customer: using a code on
+/// their account (after signing up) and seeing it.
 /// The Kitchen Design booking redeems one too (<see cref="KitchenBookingEndpoints"/>).
 /// </summary>
 public static class PromoCodeEndpoints
@@ -19,6 +20,8 @@ public static class PromoCodeEndpoints
     public const string RateLimitPolicy = "promo";
 
     public const int MaxBatch = 500;
+
+    public const int MaxImportRows = 5000;
 
     public static void AddPromoRateLimit(this RateLimiterOptions options) =>
         options.AddPolicy(RateLimitPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
@@ -41,6 +44,10 @@ public static class PromoCodeEndpoints
         staff.MapGet("/", ListAsync).WithName("ListPromoCodes").WithSummary("Promo codes, newest first");
         staff.MapGet("/summary", SummaryAsync).WithName("GetPromoCodeSummary").WithSummary("How many codes are unused, given out and redeemed, and the discount");
         staff.MapPost("/generate", GenerateAsync).WithName("GeneratePromoCodes").WithSummary($"Create new unique codes (up to {MaxBatch} at once)");
+        staff.MapGet("/{id:guid}/uses", UsesAsync).WithName("ListPromoCodeUses").WithSummary("Who used a code, latest first");
+        staff.MapPut("/{id:guid}/uses/{customerId:guid}/paid", SetPaidAsync).WithName("SetPromoCodeUsePaid")
+            .WithSummary("Tick (or untick) a customer as paid for to whoever the code was given to");
+        staff.MapPost("/import", ImportAsync).WithName("ImportPromoCodes").WithSummary("Update who codes were given to from a spreadsheet's rows");
         staff.MapPut("/{id:guid}", UpdateAsync).WithName("UpdatePromoCode").WithSummary("Who the code was given to, and a note");
         staff.MapDelete("/{id:guid}", DeleteAsync).WithName("DeletePromoCode").WithSummary("Delete an unused code");
 
@@ -61,9 +68,7 @@ public static class PromoCodeEndpoints
         ClaimsPrincipal principal, UserManager<AppUser> userManager, AppDbContext db, CancellationToken cancellationToken)
     {
         var customerId = (await userManager.GetUserAsync(principal))?.CustomerId;
-        var promo = customerId is null
-            ? null
-            : await db.PromoCodes.AsNoTracking().FirstOrDefaultAsync(candidate => candidate.CustomerId == customerId, cancellationToken);
+        var promo = customerId is null ? null : await PromoCodes.FindForCustomerAsync(db, customerId.Value, cancellationToken);
         return TypedResults.Ok(new MyPromoCodeResponse(customerId is not null, promo?.Code, promo?.DiscountCents, promo?.RedeemedAt));
     }
 
@@ -82,13 +87,13 @@ public static class PromoCodeEndpoints
         }
 
         var result = await PromoCodes.RedeemAsync(db, request.Code, customerId.Value, PromoCodes.ViaSignUp, cancellationToken);
-        if (result.Promo is not { } promo)
+        if (result.Code is null)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["code"] = [result.Error!] });
         }
 
-        loggerFactory.CreateLogger("PromoCodes").LogInformation("Promo code {Code} was redeemed on a customer's account.", promo.Code);
-        return TypedResults.Ok(new MyPromoCodeResponse(true, promo.Code, promo.DiscountCents, promo.RedeemedAt));
+        loggerFactory.CreateLogger("PromoCodes").LogInformation("Promo code {Code} was used on a customer's account.", result.Code);
+        return TypedResults.Ok(new MyPromoCodeResponse(true, result.Code, result.DiscountCents, result.RedeemedAt));
     }
 
     private static async Task<Ok<PagedResult<PromoCodeResponse>>> ListAsync(
@@ -102,9 +107,9 @@ public static class PromoCodeEndpoints
         var query = db.PromoCodes.AsNoTracking();
         query = status switch
         {
-            "available" => query.Where(promo => promo.CustomerId == null && promo.AssignedName == null && promo.AssignedPhone == null && promo.AssignedEmail == null),
-            "given" => query.Where(promo => promo.CustomerId == null && (promo.AssignedName != null || promo.AssignedPhone != null || promo.AssignedEmail != null)),
-            "redeemed" => query.Where(promo => promo.CustomerId != null),
+            "available" => query.Where(promo => !promo.Redemptions.Any() && promo.AssignedName == null && promo.AssignedPhone == null && promo.AssignedEmail == null),
+            "given" => query.Where(promo => !promo.Redemptions.Any() && (promo.AssignedName != null || promo.AssignedPhone != null || promo.AssignedEmail != null)),
+            "used" => query.Where(promo => promo.Redemptions.Any()),
             _ => query
         };
 
@@ -119,7 +124,7 @@ public static class PromoCodeEndpoints
                 (promo.AssignedEmail != null && EF.Functions.ILike(promo.AssignedEmail, pattern)) ||
                 (promo.AssignedPhone != null && promo.AssignedPhone.Contains(text)) ||
                 (promo.Note != null && EF.Functions.ILike(promo.Note, pattern)) ||
-                (promo.Customer != null && EF.Functions.ILike(promo.Customer.Name, pattern)));
+                promo.Redemptions.Any(use => EF.Functions.ILike(use.Customer!.Name, pattern)));
         }
 
         var result = await query
@@ -133,11 +138,12 @@ public static class PromoCodeEndpoints
                 promo.Note,
                 promo.CreatedAt,
                 promo.CreatedBy,
-                promo.CustomerId,
-                promo.Customer == null ? null : promo.Customer.Name,
-                promo.RedeemedAt,
-                promo.RedeemedVia,
-                promo.DiscountCents))
+                promo.Redemptions.Count,
+                promo.Redemptions.Max(use => (DateTimeOffset?)use.RedeemedAt),
+                promo.Redemptions.OrderByDescending(use => use.RedeemedAt).Select(use => use.Customer!.Name).FirstOrDefault(),
+                promo.Redemptions.Count(use => db.KitchenBookings.Any(booking => booking.PromoCode == promo.Code
+                    && booking.CustomerId == use.CustomerId && Booked.Contains(booking.Status))),
+                promo.Redemptions.Count(use => use.PaidAt != null)))
             .ToPagedResultAsync(page, pageSize, cancellationToken);
         return TypedResults.Ok(result);
     }
@@ -145,10 +151,11 @@ public static class PromoCodeEndpoints
     private static async Task<Ok<PromoSummaryResponse>> SummaryAsync(AppDbContext db, CancellationToken cancellationToken)
     {
         var total = await db.PromoCodes.CountAsync(cancellationToken);
-        var redeemed = await db.PromoCodes.CountAsync(promo => promo.CustomerId != null, cancellationToken);
+        var used = await db.PromoCodes.CountAsync(promo => promo.Redemptions.Any(), cancellationToken);
         var given = await db.PromoCodes.CountAsync(
-            promo => promo.CustomerId == null && (promo.AssignedName != null || promo.AssignedPhone != null || promo.AssignedEmail != null), cancellationToken);
-        return TypedResults.Ok(new PromoSummaryResponse(total, total - redeemed - given, given, redeemed, await PromoCodes.DiscountCentsAsync(db, cancellationToken)));
+            promo => !promo.Redemptions.Any() && (promo.AssignedName != null || promo.AssignedPhone != null || promo.AssignedEmail != null), cancellationToken);
+        var uses = await db.PromoCodeRedemptions.CountAsync(cancellationToken);
+        return TypedResults.Ok(new PromoSummaryResponse(total, total - used - given, given, used, uses, await PromoCodes.DiscountCentsAsync(db, cancellationToken)));
     }
 
     private static async Task<Ok<GeneratePromoCodesResponse>> GenerateAsync(
@@ -179,20 +186,170 @@ public static class PromoCodeEndpoints
     private static async Task<Results<Ok<PromoCodeResponse>, NotFound>> UpdateAsync(
         Guid id, UpdatePromoCodeRequest request, AppDbContext db, CancellationToken cancellationToken)
     {
-        var promo = await db.PromoCodes.Include(candidate => candidate.Customer).FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        var promo = await db.PromoCodes.FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
         if (promo is null)
         {
             return TypedResults.NotFound();
         }
 
         promo.AssignedName = Clean(request.AssignedName);
-        promo.AssignedPhone = Clean(request.AssignedPhone) is { } phone ? PhoneNumbers.Normalize(phone) ?? phone : null;
+        promo.AssignedPhone = CleanPhone(request.AssignedPhone);
         promo.AssignedEmail = Clean(request.AssignedEmail);
         promo.Note = Clean(request.Note);
         await db.SaveChangesAsync(cancellationToken);
+        var uses = await db.PromoCodeRedemptions.Where(use => use.PromoCodeId == id)
+            .OrderByDescending(use => use.RedeemedAt)
+            .Select(use => new
+            {
+                use.RedeemedAt,
+                use.Customer!.Name,
+                Booked = db.KitchenBookings.Any(booking => booking.PromoCode == promo.Code && booking.CustomerId == use.CustomerId && Booked.Contains(booking.Status)),
+                Paid = use.PaidAt != null
+            })
+            .ToListAsync(cancellationToken);
         return TypedResults.Ok(new PromoCodeResponse(
             promo.Id, promo.Code, promo.AssignedName, promo.AssignedPhone, promo.AssignedEmail, promo.Note, promo.CreatedAt, promo.CreatedBy,
-            promo.CustomerId, promo.Customer?.Name, promo.RedeemedAt, promo.RedeemedVia, promo.DiscountCents));
+            uses.Count, uses.FirstOrDefault()?.RedeemedAt, uses.FirstOrDefault()?.Name, uses.Count(use => use.Booked), uses.Count(use => use.Paid)));
+    }
+
+    private static async Task<Results<Ok<List<PromoCodeUseResponse>>, NotFound>> UsesAsync(Guid id, AppDbContext db, CancellationToken cancellationToken)
+    {
+        if (!await db.PromoCodes.AnyAsync(promo => promo.Id == id, cancellationToken))
+        {
+            return TypedResults.NotFound();
+        }
+
+        return TypedResults.Ok(await UsesQuery(db, id).ToListAsync(cancellationToken));
+    }
+
+    /// <summary>
+    /// The people who used a code, latest first, each with the kitchen design visits they booked with it (all of them,
+    /// unpaid and declined ones too, for the details) and whether whoever gave out the code was paid for them.
+    /// </summary>
+    private static IQueryable<PromoCodeUseResponse> UsesQuery(AppDbContext db, Guid id, Guid? customerId = null) =>
+        db.PromoCodeRedemptions.AsNoTracking()
+            .Where(use => use.PromoCodeId == id && (customerId == null || use.CustomerId == customerId))
+            .OrderByDescending(use => use.RedeemedAt)
+            .Select(use => new PromoCodeUseResponse(
+                use.CustomerId,
+                use.Customer!.Name,
+                use.Customer.Email,
+                use.Customer.Phone == null ? null : use.Customer.Phone.Number,
+                use.RedeemedAt,
+                use.Via,
+                use.DiscountCents,
+                use.PaidAt,
+                use.PaidBy,
+                db.KitchenBookings
+                    .Where(booking => booking.PromoCode == use.PromoCode!.Code && booking.CustomerId == use.CustomerId)
+                    .OrderByDescending(booking => booking.AppointmentDate).ThenByDescending(booking => booking.AppointmentTime)
+                    .Select(booking => new PromoCodeBookingResponse(
+                        booking.Id, booking.AppointmentDate, booking.AppointmentTime, booking.Status,
+                        booking.StreetAddress, booking.City, booking.State, booking.ZipCode, booking.CreatedAt))
+                    .ToList()));
+
+    private static async Task<Results<Ok<PromoCodeUseResponse>, NotFound>> SetPaidAsync(
+        Guid id, Guid customerId, PromoCodeUsePaidRequest request, ClaimsPrincipal principal, AppDbContext db, CancellationToken cancellationToken)
+    {
+        var use = await db.PromoCodeRedemptions.FirstOrDefaultAsync(candidate => candidate.PromoCodeId == id && candidate.CustomerId == customerId, cancellationToken);
+        if (use is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (request.Paid != (use.PaidAt is not null))
+        {
+            use.PaidAt = request.Paid ? DateTimeOffset.UtcNow : null;
+            use.PaidBy = request.Paid ? principal.Identity?.Name : null;
+            await db.SaveChangesAsync(cancellationToken);
+        }
+
+        return TypedResults.Ok(await UsesQuery(db, id, customerId).FirstAsync(cancellationToken));
+    }
+
+    /// <summary>
+    /// Who codes were given to, from a spreadsheet (the website reads the CSV): each row names a code and only the
+    /// <see cref="ImportPromoCodesRequest.Columns"/> the file had are changed (an empty cell clears that field). Unknown
+    /// codes and rows with a bad email or phone are skipped and reported; the rest are saved together.
+    /// </summary>
+    private static async Task<Results<Ok<ImportPromoCodesResponse>, ValidationProblem>> ImportAsync(
+        ImportPromoCodesRequest request, AppDbContext db, CancellationToken cancellationToken)
+    {
+        var columns = request.Columns.Select(column => column.Trim().ToLowerInvariant()).ToHashSet();
+        var unknownColumns = columns.Except(ImportColumns).ToList();
+        if (unknownColumns.Count > 0)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["columns"] = [$"Unknown columns: {string.Join(", ", unknownColumns)}."] });
+        }
+
+        if (request.Rows.Count > MaxImportRows)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["rows"] = [$"Upload at most {MaxImportRows} rows at once."] });
+        }
+
+        var wanted = request.Rows.Select(row => PromoCodes.Normalize(row.Code)).OfType<string>().Distinct().ToList();
+        var stored = await db.PromoCodes.Where(promo => wanted.Contains(promo.Code)).ToDictionaryAsync(promo => promo.Code, cancellationToken);
+
+        var problems = new List<ImportProblem>();
+        var updated = new HashSet<string>();
+        var unchanged = 0;
+        var email = new EmailAddressAttribute();
+        foreach (var row in request.Rows)
+        {
+            var code = PromoCodes.Normalize(row.Code);
+            if (code is null)
+            {
+                problems.Add(new ImportProblem(row.Line, row.Code, "No code in this row."));
+                continue;
+            }
+
+            if (!stored.TryGetValue(code, out var promo))
+            {
+                problems.Add(new ImportProblem(row.Line, code, "There's no such code."));
+                continue;
+            }
+
+            var name = Clean(row.AssignedName);
+            var phone = CleanPhone(row.AssignedPhone);
+            var mail = Clean(row.AssignedEmail);
+            var note = Clean(row.Note);
+            string? problem = null;
+            if (columns.Contains("assignedphone") && phone is not null && (PhoneNumbers.Normalize(phone) is null || phone.Length > 30))
+            {
+                problem = $"\"{phone}\" isn't a phone number.";
+            }
+            else if (columns.Contains("assignedemail") && mail is not null && (!email.IsValid(mail) || mail.Length > 320))
+            {
+                problem = $"\"{mail}\" isn't an email address.";
+            }
+            else if (name?.Length > 200 || note?.Length > 1000)
+            {
+                problem = "The name (200 characters) or the note (1000) is too long.";
+            }
+
+            if (problem is not null)
+            {
+                problems.Add(new ImportProblem(row.Line, code, problem));
+                continue;
+            }
+
+            var before = (promo.AssignedName, promo.AssignedPhone, promo.AssignedEmail, promo.Note);
+            if (columns.Contains("assignedname")) promo.AssignedName = name;
+            if (columns.Contains("assignedphone")) promo.AssignedPhone = phone;
+            if (columns.Contains("assignedemail")) promo.AssignedEmail = mail;
+            if (columns.Contains("note")) promo.Note = note;
+            if (before == (promo.AssignedName, promo.AssignedPhone, promo.AssignedEmail, promo.Note))
+            {
+                unchanged++;
+            }
+            else
+            {
+                updated.Add(code);
+            }
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+        return TypedResults.Ok(new ImportPromoCodesResponse(updated.Count, unchanged, problems));
     }
 
     private static async Task<Results<NoContent, NotFound, Conflict<string>>> DeleteAsync(Guid id, AppDbContext db, CancellationToken cancellationToken)
@@ -203,9 +360,9 @@ public static class PromoCodeEndpoints
             return TypedResults.NotFound();
         }
 
-        if (promo.CustomerId is not null)
+        if (await db.PromoCodeRedemptions.AnyAsync(use => use.PromoCodeId == id, cancellationToken))
         {
-            return TypedResults.Conflict("This code has been redeemed, so it's kept with the customer's discount.");
+            return TypedResults.Conflict("This code has been used, so it's kept with the customers' discounts.");
         }
 
         db.PromoCodes.Remove(promo);
@@ -233,7 +390,15 @@ public static class PromoCodeEndpoints
         return TypedResults.Ok(new PromoSettingsResponse(request.DiscountCents));
     }
 
+    /// <summary>Visits that count as booked: waiting for the office's decision or approved (not unpaid, expired or declined).</summary>
+    private static readonly KitchenBookingStatus[] Booked = [KitchenBookingStatus.Pending, KitchenBookingStatus.Approved];
+
+    private static readonly string[] ImportColumns = ["assignedname", "assignedphone", "assignedemail", "note"];
+
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>A phone as stored: E.164 when it's a phone number, else as typed.</summary>
+    private static string? CleanPhone(string? value) => Clean(value) is { } phone ? PhoneNumbers.Normalize(phone) ?? phone : null;
 }
 
 /// <summary><see cref="Code"/>: the code as stored ("JOE-7KQ4M2"); <see cref="Error"/>: why it can't be used.</summary>
@@ -258,14 +423,81 @@ public sealed record PromoCodeResponse(
     string? Note,
     DateTimeOffset CreatedAt,
     string? CreatedBy,
-    Guid? CustomerId,
-    string? CustomerName,
-    DateTimeOffset? RedeemedAt,
-    string? RedeemedVia,
-    long? DiscountCents);
+    int UseCount,
+    DateTimeOffset? LastUsedAt,
+    string? LastUsedBy,
+    int BookedCount,
+    int PaidCount);
 
-/// <summary>Counts: <see cref="Available"/> (unused, not given to anyone), <see cref="Given"/> (unused, given out), <see cref="Redeemed"/>.</summary>
-public sealed record PromoSummaryResponse(int Total, int Available, int Given, int Redeemed, long DiscountCents);
+/// <summary>
+/// A customer who used a code, the kitchen design visits they booked with it, and whether they were ticked as paid for
+/// (<see cref="PaidAt"/>, <see cref="PaidBy"/>).
+/// </summary>
+public sealed record PromoCodeUseResponse(
+    Guid CustomerId,
+    string Name,
+    string? Email,
+    string? Phone,
+    DateTimeOffset RedeemedAt,
+    string Via,
+    long DiscountCents,
+    DateTimeOffset? PaidAt,
+    string? PaidBy,
+    List<PromoCodeBookingResponse> Bookings);
+
+public sealed record PromoCodeBookingResponse(
+    Guid Id,
+    DateOnly Date,
+    string Time,
+    KitchenBookingStatus Status,
+    string StreetAddress,
+    string City,
+    string State,
+    string ZipCode,
+    DateTimeOffset CreatedAt);
+
+public sealed record PromoCodeUsePaidRequest
+{
+    public bool Paid { get; init; }
+}
+
+/// <summary>
+/// Codes: <see cref="Available"/> (unused, not given to anyone), <see cref="Given"/> (unused, given out), <see cref="Used"/>
+/// (used at least once); <see cref="Uses"/>: how many times codes were used in all.
+/// </summary>
+public sealed record PromoSummaryResponse(int Total, int Available, int Given, int Used, int Uses, long DiscountCents);
+
+/// <summary>
+/// <see cref="Columns"/>: which fields the spreadsheet had (assignedName, assignedPhone, assignedEmail, note); only those
+/// are changed.
+/// </summary>
+public sealed record ImportPromoCodesRequest
+{
+    public List<string> Columns { get; init; } = [];
+
+    public List<ImportPromoCodeRow> Rows { get; init; } = [];
+}
+
+/// <summary>A spreadsheet row; <see cref="Line"/> is its line in the file, for the report.</summary>
+public sealed record ImportPromoCodeRow
+{
+    public int Line { get; init; }
+
+    public string? Code { get; init; }
+
+    public string? AssignedName { get; init; }
+
+    public string? AssignedPhone { get; init; }
+
+    public string? AssignedEmail { get; init; }
+
+    public string? Note { get; init; }
+}
+
+public sealed record ImportProblem(int Line, string? Code, string Message);
+
+/// <summary><see cref="Updated"/>: codes changed; <see cref="Unchanged"/>: rows that matched what was stored; <see cref="Problems"/>: rows skipped.</summary>
+public sealed record ImportPromoCodesResponse(int Updated, int Unchanged, List<ImportProblem> Problems);
 
 public sealed record GeneratePromoCodesRequest
 {

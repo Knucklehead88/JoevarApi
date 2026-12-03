@@ -36,6 +36,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
 
     public DbSet<PromoCode> PromoCodes => Set<PromoCode>();
 
+    public DbSet<PromoCodeRedemption> PromoCodeRedemptions => Set<PromoCodeRedemption>();
+
     public DbSet<WebPushSubscription> WebPushSubscriptions => Set<WebPushSubscription>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -79,11 +81,18 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
             promo.Property(p => p.AssignedEmail).HasMaxLength(320);
             promo.Property(p => p.Note).HasMaxLength(1000);
             promo.Property(p => p.CreatedBy).HasMaxLength(256);
-            promo.Property(p => p.RedeemedVia).HasMaxLength(40);
-            // One code per customer (nulls, the unused codes, don't collide).
-            promo.HasIndex(p => p.CustomerId).IsUnique();
-            promo.HasOne(p => p.Customer).WithMany().HasForeignKey(p => p.CustomerId).OnDelete(DeleteBehavior.SetNull);
             promo.HasIndex(p => p.CreatedAt);
+        });
+
+        builder.Entity<PromoCodeRedemption>(use =>
+        {
+            use.Property(u => u.Via).HasMaxLength(40);
+            use.Property(u => u.PaidBy).HasMaxLength(256);
+            // One code per customer; a code itself can be used by any number of customers.
+            use.HasIndex(u => u.CustomerId).IsUnique();
+            use.HasIndex(u => new { u.PromoCodeId, u.RedeemedAt });
+            use.HasOne(u => u.PromoCode).WithMany(p => p.Redemptions).HasForeignKey(u => u.PromoCodeId).OnDelete(DeleteBehavior.Restrict);
+            use.HasOne(u => u.Customer).WithMany().HasForeignKey(u => u.CustomerId).OnDelete(DeleteBehavior.Cascade);
         });
 
         builder.Entity<SiteSetting>(setting =>

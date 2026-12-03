@@ -223,12 +223,7 @@ public sealed class KitchenPayments(
     /// <summary>The customer record for these details (by phone, then email); created when new. No Stripe needed.</summary>
     public async Task<Customer> FindOrCreateCustomerAsync(string name, string email, string? phone, CancellationToken cancellationToken)
     {
-        var customer = phone is null ? null : await db.Customers.Include(candidate => candidate.Phone)
-            .Where(candidate => candidate.Phone != null && candidate.Phone.Number == phone)
-            .OrderBy(candidate => candidate.CreatedAt).FirstOrDefaultAsync(cancellationToken);
-        customer ??= await db.Customers.Include(candidate => candidate.Phone)
-            .Where(candidate => candidate.Email != null && EF.Functions.ILike(candidate.Email, email))
-            .OrderBy(candidate => candidate.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+        var customer = await FindCustomerAsync(email, phone, cancellationToken);
         if (customer is null)
         {
             customer = new Customer { Name = name, Email = email, Phone = phone is null ? null : new ContactPhone { Number = phone } };
@@ -237,6 +232,31 @@ public sealed class KitchenPayments(
         }
 
         return customer;
+    }
+
+    /// <summary>The customer record with this phone, else this email (the oldest), if there is one.</summary>
+    public async Task<Customer?> FindCustomerAsync(string email, string? phone, CancellationToken cancellationToken)
+    {
+        var customer = phone is null ? null : await db.Customers.Include(candidate => candidate.Phone)
+            .Where(candidate => candidate.Phone != null && candidate.Phone.Number == phone)
+            .OrderBy(candidate => candidate.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+        return customer ?? await db.Customers.Include(candidate => candidate.Phone)
+            .Where(candidate => candidate.Email != null && EF.Functions.ILike(candidate.Email, email))
+            .OrderBy(candidate => candidate.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// The customer record of a customer's login with this phone or email: a customer who signed up by email has the
+    /// email on their login only, not on the customer record.
+    /// </summary>
+    public Task<Guid?> FindLoginCustomerIdAsync(string email, string? phone, CancellationToken cancellationToken)
+    {
+        var normalizedEmail = email.Trim().ToUpperInvariant();
+        return db.Users
+            .Where(user => user.CustomerId != null && ((phone != null && user.PhoneNumber == phone) || user.NormalizedEmail == normalizedEmail))
+            .OrderBy(user => user.PhoneNumber == phone ? 0 : 1)
+            .Select(user => user.CustomerId)
+            .FirstOrDefaultAsync(cancellationToken);
     }
 
     public async Task EnsureStripeCustomerAsync(Customer customer, CancellationToken cancellationToken)

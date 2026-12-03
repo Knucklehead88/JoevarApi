@@ -1065,22 +1065,9 @@ namespace joevarApi.Data.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
-                    b.Property<Guid?>("CustomerId")
-                        .HasColumnType("uuid");
-
-                    b.Property<long?>("DiscountCents")
-                        .HasColumnType("bigint");
-
                     b.Property<string>("Note")
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
-
-                    b.Property<DateTimeOffset?>("RedeemedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("RedeemedVia")
-                        .HasMaxLength(40)
-                        .HasColumnType("character varying(40)");
 
                     b.HasKey("Id");
 
@@ -1089,10 +1076,47 @@ namespace joevarApi.Data.Migrations
 
                     b.HasIndex("CreatedAt");
 
+                    b.ToTable("PromoCodes");
+                });
+
+            modelBuilder.Entity("PromoCodeRedemption", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("DiscountCents")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset?>("PaidAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PaidBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<Guid>("PromoCodeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("RedeemedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Via")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.HasKey("Id");
+
                     b.HasIndex("CustomerId")
                         .IsUnique();
 
-                    b.ToTable("PromoCodes");
+                    b.HasIndex("PromoCodeId", "RedeemedAt");
+
+                    b.ToTable("PromoCodeRedemptions");
                 });
 
             modelBuilder.Entity("SiteSetting", b =>
@@ -1473,14 +1497,23 @@ namespace joevarApi.Data.Migrations
                     b.Navigation("Project");
                 });
 
-            modelBuilder.Entity("PromoCode", b =>
+            modelBuilder.Entity("PromoCodeRedemption", b =>
                 {
                     b.HasOne("Customer", "Customer")
                         .WithMany()
                         .HasForeignKey("CustomerId")
-                        .OnDelete(DeleteBehavior.SetNull);
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("PromoCode", "PromoCode")
+                        .WithMany("Redemptions")
+                        .HasForeignKey("PromoCodeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
 
                     b.Navigation("Customer");
+
+                    b.Navigation("PromoCode");
                 });
 
             modelBuilder.Entity("SmsConsent", b =>
@@ -1535,6 +1568,11 @@ namespace joevarApi.Data.Migrations
                     b.Navigation("Activity");
 
                     b.Navigation("Items");
+                });
+
+            modelBuilder.Entity("PromoCode", b =>
+                {
+                    b.Navigation("Redemptions");
                 });
 #pragma warning restore 612, 618
         }

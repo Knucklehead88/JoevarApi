@@ -200,11 +200,18 @@ On Linux (Ubuntu, folder `~/Projects/JoevarApi`) the SDK is Ubuntu's `dotnet-sdk
 One-time codes ("JOE-7KQ4M2": 6 characters from an alphabet without 0/O/1/I/L, `RandomNumberGenerator`) worth a discount
 on the customer's **project price** (not the Stripe deposit), $500 by default (`SiteSetting` `PromoDiscountCents`,
 `GET`/`PUT /api/settings/promo`); a redeemed code keeps the amount it gave (`DiscountCents`). `PromoCodes.cs` holds the rules:
-`Normalize` (case, spaces and dashes ignored), `CheckAsync`, `RedeemAsync` (a code already the customer's is fine; used by
-someone else → "already been used"; one code per customer, also a unique index on `CustomerId`; the claim is a conditional
-`ExecuteUpdate` on `CustomerId == null`). Staff (`Staff` policy): `GET /api/promo-codes?search=&status=available|given|redeemed`,
-`GET /summary`, `POST /generate {count ≤ 500}`, `PUT /{id}` (who it was given to: name/phone/email/note, records only; anyone
-holding the code can use it), `DELETE /{id}` (409 once redeemed). Anyone: `GET /api/promo-codes/check?code=` (policy `promo`,
+`Normalize` (case, spaces and dashes ignored), `CheckAsync`, `RedeemAsync`. **Since 2026-12-03 a code can be used any number of
+times**: each use is a `PromoCodeRedemption` (customer, when, via, discount); one code per customer (unique index on
+`PromoCodeRedemptions.CustomerId`), so the same code again is fine, another isn't (migration `MultiUsePromoCodes` moved
+the earlier one-time uses there). A booking without a typed code from a customer who already used one (found by phone or
+email on the customer record, else on a customer's login: email sign-ups have the email only there) gets their code and
+discount, so it counts for the referrer. Staff (`Staff` policy): `GET /api/promo-codes?search=&status=available|given|redeemed`,
+`GET /summary` (`used` codes, `uses` in all), `GET /{id}/uses` (each customer with their kitchen bookings with that
+code and `PaidAt`/`PaidBy`), `PUT /{id}/uses/{customerId}/paid { paid }` (referral payments: whoever got the code is paid per
+person who books a visit; list rows have `BookedCount` = uses with a Pending/Approved booking with the code, and `PaidCount`), `POST /generate {count ≤ 500}`, `GET /{id}/uses`, `POST /import
+{ columns, rows }` (from the website's CSV upload: only the listed columns change, unknown codes and bad phones/emails are
+reported by line, ≤ 5000 rows), `PUT /{id}` (who it was given to: name/phone/email/note, records only; anyone
+holding the code can use it), `DELETE /{id}` (409 once used). Anyone: `GET /api/promo-codes/check?code=` (policy `promo`,
 30 per 15 min per IP). Signed in: `GET`/`POST /api/me/promo-code` (the login's customer record; 400 `code` for staff and
 contractors). `POST /api/kitchen-bookings` takes `promoCode` (400 `promoCode`): it finds or creates the customer record
 (`KitchenPayments.FindOrCreateCustomerAsync`, no Stripe), redeems the code for them and stores `PromoCode`/`PromoDiscountCents`

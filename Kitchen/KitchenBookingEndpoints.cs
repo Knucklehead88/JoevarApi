@@ -103,19 +103,37 @@ public static class KitchenBookingEndpoints
             return TypedResults.ValidationProblem(errors);
         }
 
-        PromoCode? promo = null;
+        RedeemResult? promo = null;
         Guid? customerId = null;
         if (promoTyped is not null)
         {
             var customer = await payments.FindOrCreateCustomerAsync(request.Name.Trim(), request.Email.Trim(), phone, cancellationToken);
             var redeemed = await PromoCodes.RedeemAsync(db, promoTyped, customer.Id, PromoCodes.ViaKitchenBooking, cancellationToken);
-            if (redeemed.Promo is null)
+            if (redeemed.Code is null)
             {
                 return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["promoCode"] = [redeemed.Error!] });
             }
 
-            promo = redeemed.Promo;
+            promo = redeemed;
             customerId = customer.Id;
+        }
+        else
+        {
+            // A customer who used a code earlier (e.g. at sign-up) and didn't type it again: the booking still counts
+            // for whoever gave them the code, and keeps their discount.
+            foreach (var known in new[]
+            {
+                (await payments.FindCustomerAsync(request.Email.Trim(), phone, cancellationToken))?.Id,
+                await payments.FindLoginCustomerIdAsync(request.Email, phone, cancellationToken)
+            })
+            {
+                if (known is { } id && await PromoCodes.FindForCustomerAsync(db, id, cancellationToken) is { } theirs)
+                {
+                    promo = theirs;
+                    customerId = id;
+                    break;
+                }
+            }
         }
 
         // With a deposit (set in the staff app, and Stripe set up), the booking waits for payment: staff only see it,
