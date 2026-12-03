@@ -64,6 +64,12 @@ public sealed class KitchenBooking
 
     /// <summary>When the deposit was refunded (declining a paid booking refunds it).</summary>
     public DateTimeOffset? RefundedAt { get; set; }
+
+    /// <summary>The promo code redeemed with this booking, if any (<see cref="global::PromoCode"/>).</summary>
+    public string? PromoCode { get; set; }
+
+    /// <summary>What that promo code takes off the project, in cents.</summary>
+    public long? PromoDiscountCents { get; set; }
 }
 
 /// <summary>

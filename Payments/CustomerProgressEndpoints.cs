@@ -162,7 +162,9 @@ public static class CustomerProgressEndpoints
                 .Where(booking => booking.CustomerId == customer.Id && booking.PaidAt != null && booking.RefundedAt == null)
                 .OrderByDescending(booking => booking.PaidAt)
                 .Select(booking => booking.PaidAt)
-                .FirstOrDefault());
+                .FirstOrDefault(),
+            db.PromoCodes.Where(promo => promo.CustomerId == customer.Id).Select(promo => promo.Code).FirstOrDefault(),
+            db.PromoCodes.Where(promo => promo.CustomerId == customer.Id).Select(promo => promo.DiscountCents).FirstOrDefault());
 }
 
 /// <summary><see cref="Key"/> is set on stages the website completes itself ("deposit").</summary>
@@ -195,4 +197,6 @@ public sealed record CustomerProgressResponse(
     string? Phone,
     List<StageCompletionResponse> Completed,
     long? DepositCents,
-    DateTimeOffset? DepositPaidAt);
+    DateTimeOffset? DepositPaidAt,
+    string? PromoCode,
+    long? PromoDiscountCents);

@@ -34,6 +34,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
 
     public DbSet<SiteSetting> SiteSettings => Set<SiteSetting>();
 
+    public DbSet<PromoCode> PromoCodes => Set<PromoCode>();
+
     public DbSet<WebPushSubscription> WebPushSubscriptions => Set<WebPushSubscription>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -66,6 +68,22 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
             completion.Property(c => c.CompletedBy).HasMaxLength(256);
             completion.HasOne<Customer>().WithMany(c => c.StageCompletions).HasForeignKey(c => c.CustomerId).OnDelete(DeleteBehavior.Cascade);
             completion.HasOne(c => c.Stage).WithMany().HasForeignKey(c => c.StageId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<PromoCode>(promo =>
+        {
+            promo.Property(p => p.Code).HasMaxLength(20);
+            promo.HasIndex(p => p.Code).IsUnique();
+            promo.Property(p => p.AssignedName).HasMaxLength(200);
+            promo.Property(p => p.AssignedPhone).HasMaxLength(30);
+            promo.Property(p => p.AssignedEmail).HasMaxLength(320);
+            promo.Property(p => p.Note).HasMaxLength(1000);
+            promo.Property(p => p.CreatedBy).HasMaxLength(256);
+            promo.Property(p => p.RedeemedVia).HasMaxLength(40);
+            // One code per customer (nulls, the unused codes, don't collide).
+            promo.HasIndex(p => p.CustomerId).IsUnique();
+            promo.HasOne(p => p.Customer).WithMany().HasForeignKey(p => p.CustomerId).OnDelete(DeleteBehavior.SetNull);
+            promo.HasIndex(p => p.CreatedAt);
         });
 
         builder.Entity<SiteSetting>(setting =>
@@ -178,6 +196,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
             booking.Property(b => b.City).HasMaxLength(100);
             booking.Property(b => b.State).HasMaxLength(40);
             booking.Property(b => b.ZipCode).HasMaxLength(10);
+            booking.Property(b => b.PromoCode).HasMaxLength(20);
             booking.Property(b => b.AppointmentTime).HasMaxLength(5);
             booking.Property(b => b.Notes).HasMaxLength(4000);
             booking.Property(b => b.Status).HasConversion<string>().HasMaxLength(20);

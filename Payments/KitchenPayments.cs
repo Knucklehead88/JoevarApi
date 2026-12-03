@@ -215,6 +215,14 @@ public sealed class KitchenPayments(
     /// <summary>The customer record for these details (by phone, then email), with a Stripe customer; created when new.</summary>
     public async Task<Customer> EnsureCustomerAsync(string name, string email, string? phone, CancellationToken cancellationToken)
     {
+        var customer = await FindOrCreateCustomerAsync(name, email, phone, cancellationToken);
+        await EnsureStripeCustomerAsync(customer, cancellationToken);
+        return customer;
+    }
+
+    /// <summary>The customer record for these details (by phone, then email); created when new. No Stripe needed.</summary>
+    public async Task<Customer> FindOrCreateCustomerAsync(string name, string email, string? phone, CancellationToken cancellationToken)
+    {
         var customer = phone is null ? null : await db.Customers.Include(candidate => candidate.Phone)
             .Where(candidate => candidate.Phone != null && candidate.Phone.Number == phone)
             .OrderBy(candidate => candidate.CreatedAt).FirstOrDefaultAsync(cancellationToken);
@@ -228,7 +236,6 @@ public sealed class KitchenPayments(
             await db.SaveChangesAsync(cancellationToken);
         }
 
-        await EnsureStripeCustomerAsync(customer, cancellationToken);
         return customer;
     }
 

@@ -90,9 +90,32 @@ public static class KitchenBookingEndpoints
             }
         }
 
+        // A promo code is checked before anything is saved, then redeemed for the booking's customer record.
+        var promoTyped = string.IsNullOrWhiteSpace(request.PromoCode) ? null : request.PromoCode;
+        if (promoTyped is not null && await PromoCodes.CheckAsync(db, promoTyped, cancellationToken) is { } promoProblem
+            && promoProblem == PromoCodes.NotFoundMessage)
+        {
+            errors["promoCode"] = [promoProblem];
+        }
+
         if (errors.Count > 0)
         {
             return TypedResults.ValidationProblem(errors);
+        }
+
+        PromoCode? promo = null;
+        Guid? customerId = null;
+        if (promoTyped is not null)
+        {
+            var customer = await payments.FindOrCreateCustomerAsync(request.Name.Trim(), request.Email.Trim(), phone, cancellationToken);
+            var redeemed = await PromoCodes.RedeemAsync(db, promoTyped, customer.Id, PromoCodes.ViaKitchenBooking, cancellationToken);
+            if (redeemed.Promo is null)
+            {
+                return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["promoCode"] = [redeemed.Error!] });
+            }
+
+            promo = redeemed.Promo;
+            customerId = customer.Id;
         }
 
         // With a deposit (set in the staff app, and Stripe set up), the booking waits for payment: staff only see it,
@@ -112,7 +135,10 @@ public static class KitchenBookingEndpoints
             Selections = request.Selections.Select(selection => $"{selection.Category.Trim()}: {selection.Option.Trim()}").ToList(),
             Notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim(),
             Status = deposit > 0 ? KitchenBookingStatus.AwaitingPayment : KitchenBookingStatus.Pending,
-            DepositCents = deposit > 0 ? deposit : null
+            DepositCents = deposit > 0 ? deposit : null,
+            CustomerId = customerId,
+            PromoCode = promo?.Code,
+            PromoDiscountCents = promo?.DiscountCents
         };
         db.KitchenBookings.Add(booking);
         if (request.Push is { } push && push.HasKnownPushService())
@@ -173,6 +199,7 @@ public static class KitchenBookingEndpoints
 
                 Visit: {booking.AppointmentDate:dddd, MMMM d, yyyy} at {time}
                 Deposit: {deposit ?? "none"}
+                Promo code: {PromoLine(booking) ?? "none"}
 
                 Name:  {booking.Name}
                 Email: {booking.Email}
@@ -212,6 +239,10 @@ public static class KitchenBookingEndpoints
         }
     }
 
+    /// <summary>"JOE-7KQ4M2 ($500 off the project)", or null without a promo code.</summary>
+    public static string? PromoLine(KitchenBooking booking) =>
+        booking.PromoCode is null ? null : $"{booking.PromoCode} ({KitchenPayments.Money(booking.PromoDiscountCents ?? 0)} off the project)";
+
     private static string CustomerEmail(KitchenBooking booking, string? deposit)
     {
         var time = DisplayTime(booking.AppointmentTime);
@@ -232,7 +263,7 @@ public static class KitchenBookingEndpoints
             your appointment.
             {payment}
             Requested visit: {booking.AppointmentDate:dddd, MMMM d, yyyy} at {time}
-            Address: {booking.AddressLine}
+            Address: {booking.AddressLine}{(PromoLine(booking) is { } promoLine ? $"{Environment.NewLine}Promo code: {promoLine}" : "")}
 
             Your selections:
             {selections}
@@ -304,6 +335,10 @@ public sealed record KitchenBookingRequest
     /// unusable one is ignored rather than refusing the booking.
     /// </summary>
     public PushSubscriptionRequest? Push { get; init; }
+
+    /// <summary>A promo code (<see cref="PromoCodes"/>), redeemed for this customer; 400 <c>promoCode</c> when it can't be.</summary>
+    [MaxLength(40)]
+    public string? PromoCode { get; init; }
 }
 
 public sealed record KitchenSelection

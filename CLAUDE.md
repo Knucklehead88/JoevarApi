@@ -195,6 +195,21 @@ On Linux (Ubuntu, folder `~/Projects/JoevarApi`) the SDK is Ubuntu's `dotnet-sdk
 - Gotcha: EF can't translate a helper method that returns an `IQueryable` (`SmsSender.LatestConsent`) inside a
   `Select` projection; the consent subquery is inlined there.
 
+## Promo codes (`Promo/`, 2026-12-03)
+
+One-time codes ("JOE-7KQ4M2": 6 characters from an alphabet without 0/O/1/I/L, `RandomNumberGenerator`) worth a discount
+on the customer's **project price** (not the Stripe deposit), $500 by default (`SiteSetting` `PromoDiscountCents`,
+`GET`/`PUT /api/settings/promo`); a redeemed code keeps the amount it gave (`DiscountCents`). `PromoCodes.cs` holds the rules:
+`Normalize` (case, spaces and dashes ignored), `CheckAsync`, `RedeemAsync` (a code already the customer's is fine; used by
+someone else → "already been used"; one code per customer, also a unique index on `CustomerId`; the claim is a conditional
+`ExecuteUpdate` on `CustomerId == null`). Staff (`Staff` policy): `GET /api/promo-codes?search=&status=available|given|redeemed`,
+`GET /summary`, `POST /generate {count ≤ 500}`, `PUT /{id}` (who it was given to: name/phone/email/note, records only; anyone
+holding the code can use it), `DELETE /{id}` (409 once redeemed). Anyone: `GET /api/promo-codes/check?code=` (policy `promo`,
+30 per 15 min per IP). Signed in: `GET`/`POST /api/me/promo-code` (the login's customer record; 400 `code` for staff and
+contractors). `POST /api/kitchen-bookings` takes `promoCode` (400 `promoCode`): it finds or creates the customer record
+(`KitchenPayments.FindOrCreateCustomerAsync`, no Stripe), redeems the code for them and stores `PromoCode`/`PromoDiscountCents`
+on the booking (in the staff booking response and both emails). The customers board response has `promoCode`/`promoDiscountCents`.
+
 ## Integrations
 
 - **Email** (`Common/OfficeEmailSender.cs`, MailKit): Contact form messages, kitchen bookings and contractor registrations go out through Gmail SMTP

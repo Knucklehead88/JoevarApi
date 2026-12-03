@@ -272,7 +272,9 @@ public static class KitchenBookingStaffEndpoints
             booking.DecidedBy,
             booking.DepositCents,
             booking.PaidAt,
-            booking.RefundedAt);
+            booking.RefundedAt,
+            booking.PromoCode,
+            booking.PromoDiscountCents);
 }
 
 public sealed record KitchenBookingResponse(
@@ -294,7 +296,9 @@ public sealed record KitchenBookingResponse(
     string? DecidedBy,
     long? DepositCents,
     DateTimeOffset? PaidAt,
-    DateTimeOffset? RefundedAt);
+    DateTimeOffset? RefundedAt,
+    string? PromoCode,
+    long? PromoDiscountCents);
 
 public sealed record ApproveKitchenBookingRequest
 {

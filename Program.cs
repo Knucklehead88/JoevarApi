@@ -64,6 +64,7 @@ builder.Services.AddRateLimiter(options =>
 {
     options.AddAuthRateLimits();
     options.AddContactRateLimit();
+    options.AddPromoRateLimit();
     options.AddVisitorPingRateLimit();
 });
 
@@ -141,6 +142,7 @@ app.MapBathroomRequestEndpoints();
 app.MapBathroomRequestStaffEndpoints();
 app.MapPaymentEndpoints();
 app.MapCustomerProgressEndpoints();
+app.MapPromoCodeEndpoints();
 app.MapKitchenBookingStaffEndpoints();
 app.MapVisitorPresenceEndpoints();
 app.MapPushEndpoints();
