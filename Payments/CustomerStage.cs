@@ -39,9 +39,6 @@ public sealed class SiteSetting
 {
     public const string KitchenDepositCents = "KitchenDepositCents";
 
-    /// <summary>The discount a promo code gives, in cents ($500 when not set).</summary>
-    public const string PromoDiscountCents = "PromoDiscountCents";
-
     public required string Key { get; set; }
 
     public required string Value { get; set; }

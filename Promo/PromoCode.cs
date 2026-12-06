@@ -1,12 +1,42 @@
 /// <summary>
-/// A promo code (e.g. "JOE-7KQ4M2") worth a discount on the customer's project (the amount set in the staff app, $500 by
-/// default, kept with each use as it was then). Staff generate codes in batches and note who each was given to (by hand
-/// or from a spreadsheet); customers use it when signing up (their profile) or booking a kitchen design visit. A code
-/// can be used any number of times, by different customers (<see cref="Redemptions"/>); each customer can use one code.
+/// A kind of promo code ("Referral", "Spring flyer"): the discount its codes give, how many times each of its codes can
+/// be used and until when. Staff create types and generate any number of codes for each.
+/// </summary>
+public sealed class PromoCodeType
+{
+    public Guid Id { get; set; }
+
+    public required string Name { get; set; }
+
+    /// <summary>Off the customer's project price, in cents; each use keeps the amount it gave.</summary>
+    public long DiscountCents { get; set; }
+
+    /// <summary>How many customers can use each code of this type; null: unlimited.</summary>
+    public int? MaxUses { get; set; }
+
+    /// <summary>The last day its codes can be used (Chicago's date); null: they never expire.</summary>
+    public DateOnly? ExpiresOn { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    public string? CreatedBy { get; set; }
+
+    public List<PromoCode> Codes { get; set; } = [];
+}
+
+/// <summary>
+/// A promo code (e.g. "JOE-7KQ4M2") of a <see cref="PromoCodeType"/>, worth that type's discount on the customer's
+/// project. Staff generate codes in batches and note who each was given to (by hand or from a spreadsheet); customers
+/// use it when signing up (their profile) or booking a kitchen design visit. A code can be used by as many customers as
+/// its type allows (<see cref="Redemptions"/>), until its type expires; each customer can use one code.
 /// </summary>
 public sealed class PromoCode
 {
     public Guid Id { get; set; }
+
+    public Guid TypeId { get; set; }
+
+    public PromoCodeType? Type { get; set; }
 
     /// <summary>Upper case, unique.</summary>
     public required string Code { get; set; }

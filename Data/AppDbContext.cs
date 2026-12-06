@@ -34,6 +34,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
 
     public DbSet<SiteSetting> SiteSettings => Set<SiteSetting>();
 
+    public DbSet<PromoCodeType> PromoCodeTypes => Set<PromoCodeType>();
+
     public DbSet<PromoCode> PromoCodes => Set<PromoCode>();
 
     public DbSet<PromoCodeRedemption> PromoCodeRedemptions => Set<PromoCodeRedemption>();
@@ -72,8 +74,16 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : Ident
             completion.HasOne(c => c.Stage).WithMany().HasForeignKey(c => c.StageId).OnDelete(DeleteBehavior.Cascade);
         });
 
+        builder.Entity<PromoCodeType>(type =>
+        {
+            type.Property(t => t.Name).HasMaxLength(100);
+            type.Property(t => t.CreatedBy).HasMaxLength(256);
+            type.HasIndex(t => t.CreatedAt);
+        });
+
         builder.Entity<PromoCode>(promo =>
         {
+            promo.HasOne(p => p.Type).WithMany(t => t.Codes).HasForeignKey(p => p.TypeId).OnDelete(DeleteBehavior.Restrict);
             promo.Property(p => p.Code).HasMaxLength(20);
             promo.HasIndex(p => p.Code).IsUnique();
             promo.Property(p => p.AssignedName).HasMaxLength(200);

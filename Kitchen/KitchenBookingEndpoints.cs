@@ -92,7 +92,7 @@ public static class KitchenBookingEndpoints
 
         // A promo code is checked before anything is saved, then redeemed for the booking's customer record.
         var promoTyped = string.IsNullOrWhiteSpace(request.PromoCode) ? null : request.PromoCode;
-        if (promoTyped is not null && await PromoCodes.CheckAsync(db, promoTyped, cancellationToken) is { } promoProblem
+        if (promoTyped is not null && (await PromoCodes.CheckAsync(db, promoTyped, cancellationToken)).Error is { } promoProblem
             && promoProblem == PromoCodes.NotFoundMessage)
         {
             errors["promoCode"] = [promoProblem];

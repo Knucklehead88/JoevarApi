@@ -1069,12 +1069,17 @@ namespace joevarApi.Data.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
 
+                    b.Property<Guid>("TypeId")
+                        .HasColumnType("uuid");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Code")
                         .IsUnique();
 
                     b.HasIndex("CreatedAt");
+
+                    b.HasIndex("TypeId");
 
                     b.ToTable("PromoCodes");
                 });
@@ -1117,6 +1122,40 @@ namespace joevarApi.Data.Migrations
                     b.HasIndex("PromoCodeId", "RedeemedAt");
 
                     b.ToTable("PromoCodeRedemptions");
+                });
+
+            modelBuilder.Entity("PromoCodeType", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CreatedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<long>("DiscountCents")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateOnly?>("ExpiresOn")
+                        .HasColumnType("date");
+
+                    b.Property<int?>("MaxUses")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedAt");
+
+                    b.ToTable("PromoCodeTypes");
                 });
 
             modelBuilder.Entity("SiteSetting", b =>
@@ -1497,6 +1536,17 @@ namespace joevarApi.Data.Migrations
                     b.Navigation("Project");
                 });
 
+            modelBuilder.Entity("PromoCode", b =>
+                {
+                    b.HasOne("PromoCodeType", "Type")
+                        .WithMany("Codes")
+                        .HasForeignKey("TypeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Type");
+                });
+
             modelBuilder.Entity("PromoCodeRedemption", b =>
                 {
                     b.HasOne("Customer", "Customer")
@@ -1573,6 +1623,11 @@ namespace joevarApi.Data.Migrations
             modelBuilder.Entity("PromoCode", b =>
                 {
                     b.Navigation("Redemptions");
+                });
+
+            modelBuilder.Entity("PromoCodeType", b =>
+                {
+                    b.Navigation("Codes");
                 });
 #pragma warning restore 612, 618
         }

@@ -8,9 +8,9 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>
-/// Promo codes (<see cref="PromoCodes"/>). Staff: the list with who each code was given to and how often it was used,
-/// who used one, generating a batch, editing who it was given to (one code, or many from a spreadsheet), deleting an
-/// unused one, and the discount setting. Anyone: checking a code (rate limited). A signed-in customer: using a code on
+/// Promo codes (<see cref="PromoCodes"/>). Staff: the code types (discount, uses per code, expiry), the list with who
+/// each code was given to and how often it was used, who used one, generating a batch of a type, editing who it was
+/// given to (one code, or many from a spreadsheet), and deleting unused ones (one, or all of them / of a type). Anyone: checking a code (rate limited). A signed-in customer: using a code on
 /// their account (after signing up) and seeing it.
 /// The Kitchen Design booking redeems one too (<see cref="KitchenBookingEndpoints"/>).
 /// </summary>
@@ -50,18 +50,22 @@ public static class PromoCodeEndpoints
         staff.MapPost("/import", ImportAsync).WithName("ImportPromoCodes").WithSummary("Update who codes were given to from a spreadsheet's rows");
         staff.MapPut("/{id:guid}", UpdateAsync).WithName("UpdatePromoCode").WithSummary("Who the code was given to, and a note");
         staff.MapDelete("/{id:guid}", DeleteAsync).WithName("DeletePromoCode").WithSummary("Delete an unused code");
+        staff.MapDelete("/", DeleteUnusedAsync).WithName("DeleteUnusedPromoCodes")
+            .WithSummary("Delete every unused code, or every unused code of one type (?typeId=); used codes are kept");
 
-        var settings = endpoints.MapGroup("/api/settings").WithTags("Promo codes").RequireAuthorization(AuthPolicies.Staff);
-        settings.MapGet("/promo", GetSettingsAsync).WithName("GetPromoSettings").WithSummary("The discount a promo code gives");
-        settings.MapPut("/promo", UpdateSettingsAsync).WithName("UpdatePromoSettings").WithSummary("Set the discount a promo code gives (codes already redeemed keep theirs)");
+        var types = endpoints.MapGroup("/api/promo-code-types").WithTags("Promo codes").RequireAuthorization(AuthPolicies.Staff);
+        types.MapGet("/", ListTypesAsync).WithName("ListPromoCodeTypes").WithSummary("The promo code types with their codes' counts, oldest first");
+        types.MapPost("/", CreateTypeAsync).WithName("CreatePromoCodeType").WithSummary("A new type: discount, uses per code, expiry");
+        types.MapPut("/{id:guid}", UpdateTypeAsync).WithName("UpdatePromoCodeType").WithSummary("Change a type (uses already made keep their discount)");
+        types.MapDelete("/{id:guid}", DeleteTypeAsync).WithName("DeletePromoCodeType").WithSummary("Delete a type and its codes, when none was used");
 
         return endpoints;
     }
 
     private static async Task<Ok<PromoCheckResponse>> CheckAsync(string? code, AppDbContext db, CancellationToken cancellationToken)
     {
-        var error = await PromoCodes.CheckAsync(db, code, cancellationToken);
-        return TypedResults.Ok(new PromoCheckResponse(error is null, error, PromoCodes.Normalize(code), await PromoCodes.DiscountCentsAsync(db, cancellationToken)));
+        var check = await PromoCodes.CheckAsync(db, code, cancellationToken);
+        return TypedResults.Ok(new PromoCheckResponse(check.Error is null, check.Error, PromoCodes.Normalize(code), check.DiscountCents));
     }
 
     private static async Task<Ok<MyPromoCodeResponse>> GetMineAsync(
@@ -100,11 +104,17 @@ public static class PromoCodeEndpoints
         AppDbContext db,
         string? search,
         string? status,
+        Guid? typeId,
         int? page,
         int? pageSize,
         CancellationToken cancellationToken)
     {
         var query = db.PromoCodes.AsNoTracking();
+        if (typeId is not null)
+        {
+            query = query.Where(promo => promo.TypeId == typeId);
+        }
+
         query = status switch
         {
             "available" => query.Where(promo => !promo.Redemptions.Any() && promo.AssignedName == null && promo.AssignedPhone == null && promo.AssignedEmail == null),
@@ -132,6 +142,8 @@ public static class PromoCodeEndpoints
             .Select(promo => new PromoCodeResponse(
                 promo.Id,
                 promo.Code,
+                promo.TypeId,
+                promo.Type!.Name,
                 promo.AssignedName,
                 promo.AssignedPhone,
                 promo.AssignedEmail,
@@ -148,22 +160,141 @@ public static class PromoCodeEndpoints
         return TypedResults.Ok(result);
     }
 
-    private static async Task<Ok<PromoSummaryResponse>> SummaryAsync(AppDbContext db, CancellationToken cancellationToken)
+    private static async Task<Ok<PromoSummaryResponse>> SummaryAsync(AppDbContext db, Guid? typeId, CancellationToken cancellationToken)
     {
-        var total = await db.PromoCodes.CountAsync(cancellationToken);
-        var used = await db.PromoCodes.CountAsync(promo => promo.Redemptions.Any(), cancellationToken);
-        var given = await db.PromoCodes.CountAsync(
+        var codes = db.PromoCodes.Where(promo => typeId == null || promo.TypeId == typeId);
+        var total = await codes.CountAsync(cancellationToken);
+        var used = await codes.CountAsync(promo => promo.Redemptions.Any(), cancellationToken);
+        var given = await codes.CountAsync(
             promo => !promo.Redemptions.Any() && (promo.AssignedName != null || promo.AssignedPhone != null || promo.AssignedEmail != null), cancellationToken);
-        var uses = await db.PromoCodeRedemptions.CountAsync(cancellationToken);
-        return TypedResults.Ok(new PromoSummaryResponse(total, total - used - given, given, used, uses, await PromoCodes.DiscountCentsAsync(db, cancellationToken)));
+        var uses = await db.PromoCodeRedemptions.CountAsync(use => typeId == null || use.PromoCode!.TypeId == typeId, cancellationToken);
+        return TypedResults.Ok(new PromoSummaryResponse(total, total - used - given, given, used, uses));
     }
 
-    private static async Task<Ok<GeneratePromoCodesResponse>> GenerateAsync(
+    private static async Task<Ok<List<PromoCodeTypeResponse>>> ListTypesAsync(AppDbContext db, CancellationToken cancellationToken)
+    {
+        var today = PromoCodes.Today();
+        return TypedResults.Ok(await db.PromoCodeTypes.AsNoTracking()
+            .OrderBy(type => type.CreatedAt)
+            .Select(type => new PromoCodeTypeResponse(
+                type.Id,
+                type.Name,
+                type.DiscountCents,
+                type.MaxUses,
+                type.ExpiresOn,
+                type.ExpiresOn != null && type.ExpiresOn < today,
+                type.CreatedAt,
+                type.CreatedBy,
+                type.Codes.Count,
+                type.Codes.Count(promo => promo.Redemptions.Any()),
+                type.Codes.Sum(promo => promo.Redemptions.Count)))
+            .ToListAsync(cancellationToken));
+    }
+
+    private static async Task<Results<Ok<PromoCodeTypeResponse>, ValidationProblem>> CreateTypeAsync(
+        PromoCodeTypeRequest request, ClaimsPrincipal principal, AppDbContext db, CancellationToken cancellationToken)
+    {
+        if (TypeErrors(request, null) is { } errors)
+        {
+            return TypedResults.ValidationProblem(errors);
+        }
+
+        var type = new PromoCodeType { Name = request.Name.Trim(), CreatedBy = principal.Identity?.Name };
+        Apply(type, request);
+        db.PromoCodeTypes.Add(type);
+        await db.SaveChangesAsync(cancellationToken);
+        return TypedResults.Ok(await TypeResponseAsync(db, type.Id, cancellationToken));
+    }
+
+    private static async Task<Results<Ok<PromoCodeTypeResponse>, NotFound, ValidationProblem>> UpdateTypeAsync(
+        Guid id, PromoCodeTypeRequest request, AppDbContext db, CancellationToken cancellationToken)
+    {
+        var type = await db.PromoCodeTypes.FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        if (type is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (TypeErrors(request, type) is { } errors)
+        {
+            return TypedResults.ValidationProblem(errors);
+        }
+
+        Apply(type, request);
+        await db.SaveChangesAsync(cancellationToken);
+        return TypedResults.Ok(await TypeResponseAsync(db, type.Id, cancellationToken));
+    }
+
+    /// <summary>Deletes a type with its codes, as long as none of them was used (uses keep the customers' discounts).</summary>
+    private static async Task<Results<NoContent, NotFound, Conflict<string>>> DeleteTypeAsync(Guid id, AppDbContext db, CancellationToken cancellationToken)
+    {
+        var type = await db.PromoCodeTypes.FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        if (type is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (await db.PromoCodeRedemptions.AnyAsync(use => use.PromoCode!.TypeId == id, cancellationToken))
+        {
+            return TypedResults.Conflict("Some of its codes have been used, so this type is kept with the customers' discounts.");
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.PromoCodes.Where(promo => promo.TypeId == id).ExecuteDeleteAsync(cancellationToken);
+        db.PromoCodeTypes.Remove(type);
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.NoContent();
+    }
+
+    private static Dictionary<string, string[]>? TypeErrors(PromoCodeTypeRequest request, PromoCodeType? current)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(request.Name))
+        {
+            errors["name"] = ["Give the type a name."];
+        }
+
+        // A date already passed is only kept when it was already set (e.g. renaming an expired type).
+        if (request.ExpiresOn is { } last && last < PromoCodes.Today() && last != current?.ExpiresOn)
+        {
+            errors["expiresOn"] = ["Choose today or a later date."];
+        }
+
+        return errors.Count > 0 ? errors : null;
+    }
+
+    private static void Apply(PromoCodeType type, PromoCodeTypeRequest request)
+    {
+        type.Name = request.Name.Trim();
+        type.DiscountCents = request.DiscountCents;
+        type.MaxUses = request.MaxUses;
+        type.ExpiresOn = request.ExpiresOn;
+    }
+
+    private static async Task<PromoCodeTypeResponse> TypeResponseAsync(AppDbContext db, Guid id, CancellationToken cancellationToken)
+    {
+        var today = PromoCodes.Today();
+        return await db.PromoCodeTypes.AsNoTracking()
+            .Where(type => type.Id == id)
+            .Select(type => new PromoCodeTypeResponse(
+                type.Id, type.Name, type.DiscountCents, type.MaxUses, type.ExpiresOn, type.ExpiresOn != null && type.ExpiresOn < today,
+                type.CreatedAt, type.CreatedBy, type.Codes.Count, type.Codes.Count(promo => promo.Redemptions.Any()),
+                type.Codes.Sum(promo => promo.Redemptions.Count)))
+            .FirstAsync(cancellationToken);
+    }
+
+    private static async Task<Results<Ok<GeneratePromoCodesResponse>, ValidationProblem>> GenerateAsync(
         GeneratePromoCodesRequest request,
         ClaimsPrincipal principal,
         AppDbContext db,
         CancellationToken cancellationToken)
     {
+        if (!await db.PromoCodeTypes.AnyAsync(type => type.Id == request.TypeId, cancellationToken))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["typeId"] = ["Choose the type of codes to generate."] });
+        }
+
         // Random codes, checked against each other and the ones already stored (a clash is rare but possible).
         var existing = (await db.PromoCodes.Select(promo => promo.Code).ToListAsync(cancellationToken)).ToHashSet();
         var codes = new HashSet<string>();
@@ -178,7 +309,7 @@ public static class PromoCodeEndpoints
 
         // Same time for the batch, so it lists together (ordered by code within it).
         var now = DateTimeOffset.UtcNow;
-        db.PromoCodes.AddRange(codes.Select(code => new PromoCode { Code = code, CreatedAt = now, CreatedBy = principal.Identity?.Name }));
+        db.PromoCodes.AddRange(codes.Select(code => new PromoCode { Code = code, TypeId = request.TypeId, CreatedAt = now, CreatedBy = principal.Identity?.Name }));
         await db.SaveChangesAsync(cancellationToken);
         return TypedResults.Ok(new GeneratePromoCodesResponse(codes.Count));
     }
@@ -186,7 +317,7 @@ public static class PromoCodeEndpoints
     private static async Task<Results<Ok<PromoCodeResponse>, NotFound>> UpdateAsync(
         Guid id, UpdatePromoCodeRequest request, AppDbContext db, CancellationToken cancellationToken)
     {
-        var promo = await db.PromoCodes.FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        var promo = await db.PromoCodes.Include(candidate => candidate.Type).FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
         if (promo is null)
         {
             return TypedResults.NotFound();
@@ -208,7 +339,7 @@ public static class PromoCodeEndpoints
             })
             .ToListAsync(cancellationToken);
         return TypedResults.Ok(new PromoCodeResponse(
-            promo.Id, promo.Code, promo.AssignedName, promo.AssignedPhone, promo.AssignedEmail, promo.Note, promo.CreatedAt, promo.CreatedBy,
+            promo.Id, promo.Code, promo.TypeId, promo.Type!.Name, promo.AssignedName, promo.AssignedPhone, promo.AssignedEmail, promo.Note, promo.CreatedAt, promo.CreatedBy,
             uses.Count, uses.FirstOrDefault()?.RedeemedAt, uses.FirstOrDefault()?.Name, uses.Count(use => use.Booked), uses.Count(use => use.Paid)));
     }
 
@@ -370,24 +501,24 @@ public static class PromoCodeEndpoints
         return TypedResults.NoContent();
     }
 
-    private static async Task<Ok<PromoSettingsResponse>> GetSettingsAsync(AppDbContext db, CancellationToken cancellationToken) =>
-        TypedResults.Ok(new PromoSettingsResponse(await PromoCodes.DiscountCentsAsync(db, cancellationToken)));
-
-    private static async Task<Ok<PromoSettingsResponse>> UpdateSettingsAsync(
-        PromoSettingsRequest request, ClaimsPrincipal principal, AppDbContext db, CancellationToken cancellationToken)
+    /// <summary>
+    /// Clearing out codes in bulk. Used ones stay, like with a single delete: they hold the customers' discounts and the
+    /// referral history. A code used at the same moment can't be lost: the delete only takes codes with no use.
+    /// </summary>
+    private static async Task<Results<Ok<DeletedPromoCodesResponse>, NotFound>> DeleteUnusedAsync(
+        Guid? typeId,
+        AppDbContext db,
+        CancellationToken cancellationToken)
     {
-        var setting = await db.SiteSettings.FirstOrDefaultAsync(candidate => candidate.Key == SiteSetting.PromoDiscountCents, cancellationToken);
-        if (setting is null)
+        if (typeId is { } id && !await db.PromoCodeTypes.AnyAsync(type => type.Id == id, cancellationToken))
         {
-            setting = new SiteSetting { Key = SiteSetting.PromoDiscountCents, Value = "0" };
-            db.SiteSettings.Add(setting);
+            return TypedResults.NotFound();
         }
 
-        setting.Value = request.DiscountCents.ToString(CultureInfo.InvariantCulture);
-        setting.UpdatedAt = DateTimeOffset.UtcNow;
-        setting.UpdatedBy = principal.Identity?.Name;
-        await db.SaveChangesAsync(cancellationToken);
-        return TypedResults.Ok(new PromoSettingsResponse(request.DiscountCents));
+        var codes = db.PromoCodes.Where(promo => typeId == null || promo.TypeId == typeId);
+        var deleted = await codes.Where(promo => !promo.Redemptions.Any()).ExecuteDeleteAsync(cancellationToken);
+        var kept = await codes.CountAsync(cancellationToken);
+        return TypedResults.Ok(new DeletedPromoCodesResponse(deleted, kept));
     }
 
     /// <summary>Visits that count as booked: waiting for the office's decision or approved (not unpaid, expired or declined).</summary>
@@ -400,6 +531,9 @@ public static class PromoCodeEndpoints
     /// <summary>A phone as stored: E.164 when it's a phone number, else as typed.</summary>
     private static string? CleanPhone(string? value) => Clean(value) is { } phone ? PhoneNumbers.Normalize(phone) ?? phone : null;
 }
+
+/// <summary><see cref="Kept"/>: the used codes left (all of them, or of the type).</summary>
+public sealed record DeletedPromoCodesResponse(int Deleted, int Kept);
 
 /// <summary><see cref="Code"/>: the code as stored ("JOE-7KQ4M2"); <see cref="Error"/>: why it can't be used.</summary>
 public sealed record PromoCheckResponse(bool Valid, string? Error, string? Code, long DiscountCents);
@@ -417,6 +551,8 @@ public sealed record RedeemPromoCodeRequest
 public sealed record PromoCodeResponse(
     Guid Id,
     string Code,
+    Guid TypeId,
+    string TypeName,
     string? AssignedName,
     string? AssignedPhone,
     string? AssignedEmail,
@@ -465,7 +601,42 @@ public sealed record PromoCodeUsePaidRequest
 /// Codes: <see cref="Available"/> (unused, not given to anyone), <see cref="Given"/> (unused, given out), <see cref="Used"/>
 /// (used at least once); <see cref="Uses"/>: how many times codes were used in all.
 /// </summary>
-public sealed record PromoSummaryResponse(int Total, int Available, int Given, int Used, int Uses, long DiscountCents);
+public sealed record PromoSummaryResponse(int Total, int Available, int Given, int Used, int Uses);
+
+/// <summary>
+/// A type with its numbers: <see cref="MaxUses"/> per code (null: unlimited), <see cref="ExpiresOn"/> its codes' last
+/// day (null: never); <see cref="CodeCount"/> codes, <see cref="UsedCodeCount"/> of them used, <see cref="UseCount"/> uses.
+/// </summary>
+public sealed record PromoCodeTypeResponse(
+    Guid Id,
+    string Name,
+    long DiscountCents,
+    int? MaxUses,
+    DateOnly? ExpiresOn,
+    bool IsExpired,
+    DateTimeOffset CreatedAt,
+    string? CreatedBy,
+    int CodeCount,
+    int UsedCodeCount,
+    int UseCount);
+
+public sealed record PromoCodeTypeRequest
+{
+    [Required]
+    [MaxLength(100)]
+    public required string Name { get; init; }
+
+    /// <summary>At most $100,000; $0 is allowed.</summary>
+    [Range(0, 10_000_000, ErrorMessage = "Enter an amount from $0 to $100,000.")]
+    public long DiscountCents { get; init; }
+
+    /// <summary>Null: unlimited.</summary>
+    [Range(1, 1_000_000, ErrorMessage = "Enter a number of uses from 1 to 1,000,000, or choose Unlimited.")]
+    public int? MaxUses { get; init; }
+
+    /// <summary>The last day the codes work (Chicago's date); null: never expire.</summary>
+    public DateOnly? ExpiresOn { get; init; }
+}
 
 /// <summary>
 /// <see cref="Columns"/>: which fields the spreadsheet had (assignedName, assignedPhone, assignedEmail, note); only those
@@ -501,6 +672,8 @@ public sealed record ImportPromoCodesResponse(int Updated, int Unchanged, List<I
 
 public sealed record GeneratePromoCodesRequest
 {
+    public Guid TypeId { get; init; }
+
     [Range(1, PromoCodeEndpoints.MaxBatch, ErrorMessage = "Generate from 1 to 500 codes at once.")]
     public int Count { get; init; }
 }
@@ -521,13 +694,4 @@ public sealed record UpdatePromoCodeRequest
 
     [MaxLength(1000)]
     public string? Note { get; init; }
-}
-
-public sealed record PromoSettingsResponse(long DiscountCents);
-
-public sealed record PromoSettingsRequest
-{
-    /// <summary>At most $100,000; $0 is allowed (codes then give nothing).</summary>
-    [Range(0, 10_000_000, ErrorMessage = "Enter an amount from $0 to $100,000.")]
-    public long DiscountCents { get; init; }
 }
